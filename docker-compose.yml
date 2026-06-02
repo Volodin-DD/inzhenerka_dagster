@@ -1,0 +1,123 @@
+services:
+  postgresql:
+    image: postgres:16
+    container_name: postgresql
+    restart: always
+    environment:
+      POSTGRES_USER: "postgres_user"
+      POSTGRES_PASSWORD: "postgres_password"
+      POSTGRES_DB: "postgres_db"
+    volumes:
+      - postgresql_data:/var/lib/postgresql/data
+    networks:
+      - dagster_network
+
+  postgres_assets:
+    image: postgis/postgis:16-3.4
+    container_name: postgres_assets
+    restart: always
+    environment:
+      POSTGRES_USER: "dagster"
+      POSTGRES_PASSWORD: "dagster"
+      POSTGRES_DB: "scooters"
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_assets_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dagster -d scooters"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - dagster_network
+
+  code_location:
+    build:
+      context: .
+      dockerfile: ./Dockerfile_code_location
+    container_name: code_location
+    image: code_location_image
+    restart: always
+    env_file: ".env"
+    depends_on:
+      postgres_assets:
+        condition: service_healthy
+    networks:
+      - dagster_network
+
+  dbt_init:
+    image: code_location_image
+    container_name: dbt_init
+    command: bash -c "cd /opt/dagster/app/dbt-scooters && dbt seed"
+    env_file: ".env"
+    depends_on:
+      postgres_assets:
+        condition: service_healthy
+    networks:
+      - dagster_network
+    profiles:
+      - init
+
+  webserver:
+    build:
+      context: .
+      dockerfile: ./Dockerfile_webserver
+    entrypoint:
+      - dagster-webserver
+      - -h
+      - "0.0.0.0"
+      - -p
+      - "3000"
+      - -w
+      - workspace.yaml
+    container_name: webserver
+    restart: always
+    expose:
+      - "3000"
+    ports:
+      - "127.0.0.1:3000:3000"
+    env_file: ".env"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /tmp/io_manager_storage:/tmp/io_manager_storage
+      - /tmp/compute_logs:/tmp/compute_logs
+      - /tmp/artifacts:/tmp/artifacts
+    networks:
+      - dagster_network
+    depends_on:
+      - postgresql
+      - code_location
+
+  daemon:
+    build:
+      context: .
+      dockerfile: ./Dockerfile_webserver
+    entrypoint:
+      - dagster-daemon
+      - run
+    container_name: daemon
+    restart: always
+    env_file: ".env"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /tmp/io_manager_storage:/tmp/io_manager_storage
+      - /tmp/compute_logs:/tmp/compute_logs
+      - /tmp/artifacts:/tmp/artifacts
+    networks:
+      - dagster_network
+    depends_on:
+      - postgresql
+      - code_location
+
+networks:
+  dagster_network:
+    driver: bridge
+    name: dagster_network
+
+volumes:
+  postgresql_data:
+    external: false
+  postgres_assets_data:
+    external: false

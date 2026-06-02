@@ -1,0 +1,305 @@
+version: 2
+
+sources:
+  - name: "scooters_raw"
+    schema: "public"
+    description: "Raw data provided by scooters service"
+    loader: "dagster"
+    tables:
+      - name: "trips"
+        description: "Scooter trips"
+        loaded_at_field: "finished_at"
+        meta:
+          dagster:
+            asset_key: ["trips"]
+        freshness:
+          warn_after:
+            count: 1
+            period: "day"
+          error_after:
+            count: 3650
+            period: "day"
+        columns:
+          - name: "user_id"
+            description: "User identifier"
+            data_tests:
+              - not_null
+              - relationships:
+                  arguments:
+                    name: "every_trip_has_user"
+                    to: "source('scooters_raw', 'users')"
+                    field: "id"
+
+      - name: "users"
+        description: "Users of scooter service"
+        meta:
+          dagster:
+            asset_key: ["users"]
+        columns:
+          - name: "sex"
+            description: "User gender"
+            data_tests:
+              - accepted_values:
+                  arguments:
+                    values: [ "M", "F" ]
+              - not_null:
+                  config:
+                    severity: "warn"
+
+      - name: "events"
+        description: "Raw user events with duplicates"
+        meta:
+          dagster:
+            asset_key: ["events"]
+
+models:
+  - name: "trips_prep"
+    description: "Trips prepared for analysis"
+    config:
+      materialized: "view"
+    data_tests:
+      - row_count_equal:
+          arguments:
+            compare_model: "source('scooters_raw', 'trips')"
+
+  - name: "trips_users"
+    description: "Prepared trips enriched with users data"
+    config:
+      materialized: "incremental"
+      post-hook:
+        - "analyze dbt.trips_users"
+        - sql: "vacuum dbt.trips_users"
+          transaction: false
+
+  - name: "trips_stat"
+    description: "Overall trips statistics"
+
+  - name: "trips_stat_daily"
+    description: "Overall trips statistics per day"
+    config:
+      indexes:
+        - columns: ["date"]
+
+  - name: "trips_age_daily"
+    description: "Daily trips statistics by user age"
+    data_tests:
+      - unique:
+          arguments:
+            column_name: "date::text || age::text"
+      - unique_key:
+          arguments:
+            columns: [ "date", "age" ]
+
+  - name: "trips_age_daily_stat"
+    description: "Aggregation of daily trips statistics by user age"
+
+  - name: "trips_age_group"
+    description: "Overall trips statistics by user age group"
+
+  - name: "trips_geom"
+    description: "Trips prepared for geometry analysis"
+    config:
+      materialized: "view"
+
+  - name: "parking_start_stat"
+    description: "Trip start parking statistics by 500 m hexagons"
+
+  - name: "parking_finish_stat"
+    description: "Trip finish parking statistics by 10 m hexagons"
+
+  - name: "events_prep"
+    description: "User events prepared for following processing"
+    config:
+      materialized: "view"
+      event_time: "timestamp"
+    columns:
+      - name: "date"
+        description: |
+          Date of event derived from timestamp.
+          Imitates Hive-styled partitioning of events by date.
+          It is needed for efficient incremental processing by engines
+          with partitioning support (i.e. Trino).
+
+  - name: "events_clean"
+    description: "User events without duplicates"
+    config:
+      materialized: "incremental"
+      incremental_strategy: "merge"
+      unique_key: [ "user_id", "timestamp", "type_id" ]
+
+  - name: "events_clean_v2"
+    description: "User events without duplicates"
+    config:
+      materialized: "incremental"
+      incremental_strategy: "merge"
+      unique_key: [ "user_id", "timestamp", "type_id" ]
+      meta:
+        owner: "Igor Dushnin"
+        incrementality:
+          start_date: "2023-06-01"
+          days_max: 60
+
+  - name: "trips_concurrency"
+    description: "Number of simultaneous rides in time"
+    config:
+      materialized: "incremental"
+
+  - name: "companies"
+    description: "Scooter satistics by company"
+
+  - name: "companies_trips"
+    description: "Trip satistics by company"
+    columns:
+      - name: "company"
+        description: "Scooters manufacturing company"
+        data_tests:
+          - unique
+
+  - name: "events_full"
+    description: "User events enriched with meaningful types"
+    config:
+      materialized: "view"
+      meta:
+        unique_key: [ "user_id", "timestamp", "type_id" ]
+        testing:
+          days_max: 60
+    data_tests: [ "unique_key_meta" ]
+
+  - name: "events_stream"
+    description: "User events prepared for product analysis"
+    config:
+      materialized: "ephemeral"
+
+  - name: "events_stat"
+    description: "Overall user events statistics"
+
+  - name: "sex_age_pivot"
+    description: "Trips per age grouped by sex"
+    data_tests:
+      - unique_key:
+          arguments:
+            columns: [ "age" ]
+      - dbt_expectations.expect_table_column_count_to_equal:
+          arguments:
+            value: 3
+    columns:
+      - name: "age"
+        description: "Numerical age of user"
+        data_tests:
+          - "dbt_utils.not_constant"
+
+  - name: "book_scooter_retention"
+    description: >
+      Retention analysis which tells how many people
+      started search for scooter and finally booked it on or after
+      1, 7, 14 days (or weeks, months, years), etc
+
+  - name: time_spine_daily
+    config:
+      materialized: "table"
+    time_spine:
+      standard_granularity_column: date_day
+    columns:
+      - name: date_day
+        granularity: day
+
+  - name: "users_prep"
+    description: "Users prepared for analysis without sensitive data"
+    config:
+      materialized: "view"
+
+  - name: "users_class_weekly_trips"
+    description: "User classification based on trips during the week"
+    data_tests:
+      - unique_key:
+          arguments:
+            columns: [ "user_id" ]
+    columns:
+      - name: "regular"
+        description: "Regular user, rides at least 3 days a week"
+      - name: "fan"
+        description: "Enthusiast, uses the service on average at least 6 days a week"
+
+  - name: "users_class_weekly_destination_trips"
+    description: "User classification based on trips during the week considering the destination"
+    data_tests:
+      - unique_key:
+          arguments:
+            columns: [ "user_id" ]
+    columns:
+      - name: "to_work"
+        description: "Travels to the same place (to work) in the morning at least three times a week"
+
+  - name: "users_class_monthly_trips"
+    description: "User classification based on the number of trips per month"
+    data_tests:
+      - unique_key:
+          arguments:
+            columns: [ "user_id" ]
+    columns:
+      - name: "rare"
+        description: "infrequent/occasional trips, no more than 2 trips per month"
+
+  - name: "users_class"
+    description: >
+      Combining all features into a consolidated table.
+      Joining with the users table to label each user
+    data_tests:
+      - unique_key:
+          arguments:
+            columns: [ "user_id" ]
+
+  - name: "users_class_stat"
+    description: >
+      Calculation of overall group statistics:
+        - number of users in each group
+        - total number of users for information and validation
+
+  - name: "trips_age_sex_daily"
+    description: "Daily trips statistics by user age and gender"
+    data_tests:
+      - unique_key:
+          arguments:
+            columns: [ "date", "age", "sex" ]
+
+  - name: "trips_age_sex_weekly"
+    description: "Weekly trips statistics by user age and gender"
+    data_tests:
+      - unique_key:
+          arguments:
+            columns: [ "week", "age", "sex" ]
+
+  - name: "trips_age_sex_monthly"
+    description: "Monthly trips statistics by user age and gender"
+    data_tests:
+      - unique_key:
+          arguments:
+            columns: [ "month", "age", "sex" ]
+
+  - name: "battery_state"
+    description: "Fake simulated data of scooter batteries state in time"
+    config:
+      materialized: "table"
+      event_time: "event_ts"
+
+  - name: "battery_state_clean"
+    description: "Clean simulated data of scooter batteries state in time"
+    config:
+      materialized: "incremental"
+      incremental_strategy: "microbatch"
+      event_time: "event_ts"
+      unique_key: [ "event_ts", "scooter_id" ]
+      begin: "2025-07-01"
+      batch_size: "month"
+      lookback: 1
+
+  - name: "battery_state_diff"
+    description: "Difference between consecutive battery state events"
+    config:
+      materialized: "incremental"
+      incremental_strategy: "microbatch"
+      event_time: "event_ts"
+      unique_key: [ "event_ts", "scooter_id" ]
+      begin: "2025-07-01"
+      batch_size: "month"
+      lookback: 1
