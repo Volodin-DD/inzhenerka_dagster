@@ -21,7 +21,6 @@ build/
 # dbt
 dbt-scooters/target/
 dbt-scooters/dbt_packages/
-dbt-scooters/profiles.yml
 dbt-scooters/logs/
 
 # IDE / OS
